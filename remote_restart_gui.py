@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
-远程重启电脑控制器 v2.0
+远程重启电脑控制器 v2.2
 独立 GUI 应用，不依赖 OpenClaw
-监控指定邮箱，收到特定主题的邮件后执行重启/关机命令
+监控指定邮笱，收到特定主题的邮件后执行重启/关机命令
 
-优化：
-1. 自动清理 7 天前的日志
-2. 只检测新邮件，避免重复执行
-3. 界面优化：自动居中、固定大小、合理布局
-4. 纯 Python 实现
+修复 (v2.2):
+1. 解决 tkinter 跨线程访问 UI 控件的线程安全问题（快照机制）
+2. 修复 MIMEText 中文乱码（body 直接传入构造器）
+3. IMAP 连接增加 try/finally 保护，防止异常时连接泄漏
+4. 邮件去重改用稳定的 Message-ID（替代可变的 IMAP 序列号）
+5. 邮件搜索改用 SINCE 过滤，避免全量扫描
+6. 修复 check_email_now 直接在主线程阱塞 UI 的问题
+7. 修复 save_config 覆盖隐藏配置字段的问题
+8. 新增取消重启/关机按钮
+9. 修复循环忙等待（time.sleep 替代 Event().wait）
 """
 
 import tkinter as tk
@@ -18,11 +23,15 @@ import email
 import json
 import subprocess
 import threading
+import time
+import select
+import smtplib
+from email.mime.text import MIMEText
 import sys
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
-from email.header import decode_header, make_header
+from email.header import decode_header, make_header, Header
 
 # 配置路径
 CONFIG_FILE = Path(__file__).parent / 'config.json'
@@ -50,7 +59,8 @@ DEFAULT_CONFIG = {
         "auto_start": True,  # 启动时自动开始监控
         "log_retention_days": 7,  # 日志保留天数
         "ignore_old_days": 3,  # 忽略 3 天前的邮件
-        "delete_after_process": True  # 处理后删除邮件
+        "delete_after_process": True,  # 处理后删除邮件
+        "use_idle": False  # 是否使用 IMAP IDLE 实时推送
     },
     "log_file": "./logs/controller.log"
 }
@@ -61,11 +71,12 @@ class RemoteRestartApp:
     
     def __init__(self, root):
         self.root = root
-        self.root.title("远程重启电脑控制器 v2.1")
+        self.root.title("远程重启电脑控制器 v2.2")
         
-        # 界面优化：固定窗口大小，不可最大化
-        self.root.resizable(False, False)
-        self.root.geometry("950x850")
+        # 窗口设置：可缩放，设定初始尺寸和最小尺寸
+        self.root.resizable(True, True)
+        self.root.minsize(860, 500)
+        self.root.geometry("960x580")
         
         # 窗口居中
         self.center_window()
@@ -75,6 +86,8 @@ class RemoteRestartApp:
         self.state = self.load_state()
         self.monitoring = False
         self.monitor_thread = None
+        self._monitoring_config = None  # UI 配置快照，由主线程设置，子线程只读
+        self.use_idle_var = tk.BooleanVar(value=False)  # IMAP IDLE 开关
         
         # 创建界面
         self.create_menu()
@@ -94,10 +107,10 @@ class RemoteRestartApp:
         self.root.after(3000, self.cleanup_old_logs)
     
     def center_window(self):
-        """窗口居中"""
+        """窗口居中（使用当前设定的 geometry 尺寸）"""
         self.root.update_idletasks()
-        width = 950
-        height = 850
+        width = self.root.winfo_width() or 960
+        height = self.root.winfo_height() or 580
         x = (self.root.winfo_screenwidth() // 2) - (width // 2)
         y = (self.root.winfo_screenheight() // 2) - (height // 2)
         self.root.geometry(f'{width}x{height}+{x}+{y}')
@@ -152,96 +165,120 @@ class RemoteRestartApp:
         help_menu.add_command(label="关于", command=self.show_about)
     
     def create_widgets(self):
-        """创建主界面组件"""
-        # 主框架
-        main_frame = ttk.Frame(self.root, padding="10")
-        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        """创建主界面组件 - 左右两列布局"""
+        # 根窗口 grid
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
         
-        # 邮箱配置区域
-        email_frame = ttk.LabelFrame(main_frame, text="📧 邮箱配置", padding="8")
-        email_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=5)
+        # 主框架
+        main_frame = ttk.Frame(self.root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        # 左列固定宽度，右列（日志）自动伸展
+        main_frame.columnconfigure(0, weight=0, minsize=390)
+        main_frame.columnconfigure(1, weight=1)
+        main_frame.rowconfigure(0, weight=1)
+        
+        # ── 左侧配置区 ──────────────────────────────────
+        left_frame = ttk.Frame(main_frame)
+        left_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), padx=(0, 8))
+        left_frame.columnconfigure(0, weight=1)
+        left_frame.rowconfigure(1, weight=1)  # 白名单行可纵向拉伸
+        
+        # 邮箱配置
+        email_frame = ttk.LabelFrame(left_frame, text="📧 邮箱配置", padding="8")
+        email_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=(0, 5))
         email_frame.columnconfigure(1, weight=1)
         
-        # 邮箱地址
         ttk.Label(email_frame, text="监控邮箱:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.email_entry = ttk.Entry(email_frame, width=50)
-        self.email_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), pady=3, padx=5)
+        self.email_entry = ttk.Entry(email_frame)
+        self.email_entry.grid(row=0, column=1, columnspan=3, sticky=(tk.W, tk.E), pady=3, padx=(5, 0))
         
-        # 授权码
         ttk.Label(email_frame, text="授权码:").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.auth_entry = ttk.Entry(email_frame, width=50, show="*")
-        self.auth_entry.grid(row=1, column=1, sticky=(tk.W, tk.E), pady=3, padx=5)
+        self.auth_entry = ttk.Entry(email_frame, show="*")
+        self.auth_entry.grid(row=1, column=1, columnspan=3, sticky=(tk.W, tk.E), pady=3, padx=(5, 0))
         
-        # SMTP 服务器
         ttk.Label(email_frame, text="SMTP 服务器:").grid(row=2, column=0, sticky=tk.W, pady=3)
-        self.smtp_entry = ttk.Entry(email_frame, width=30)
-        self.smtp_entry.grid(row=2, column=1, sticky=tk.W, pady=3, padx=5)
-        ttk.Label(email_frame, text="端口:").grid(row=2, column=2, sticky=tk.W, pady=3, padx=5)
-        self.smtp_port_entry = ttk.Entry(email_frame, width=8)
+        self.smtp_entry = ttk.Entry(email_frame)
+        self.smtp_entry.grid(row=2, column=1, sticky=(tk.W, tk.E), pady=3, padx=(5, 4))
+        ttk.Label(email_frame, text="端口:").grid(row=2, column=2, sticky=tk.W)
+        self.smtp_port_entry = ttk.Entry(email_frame, width=7)
         self.smtp_port_entry.grid(row=2, column=3, sticky=tk.W, pady=3)
         
-        # IMAP 服务器
         ttk.Label(email_frame, text="IMAP 服务器:").grid(row=3, column=0, sticky=tk.W, pady=3)
-        self.imap_entry = ttk.Entry(email_frame, width=30)
-        self.imap_entry.grid(row=3, column=1, sticky=tk.W, pady=3, padx=5)
-        ttk.Label(email_frame, text="端口:").grid(row=3, column=2, sticky=tk.W, pady=3, padx=5)
-        self.imap_port_entry = ttk.Entry(email_frame, width=8)
+        self.imap_entry = ttk.Entry(email_frame)
+        self.imap_entry.grid(row=3, column=1, sticky=(tk.W, tk.E), pady=3, padx=(5, 4))
+        ttk.Label(email_frame, text="端口:").grid(row=3, column=2, sticky=tk.W)
+        self.imap_port_entry = ttk.Entry(email_frame, width=7)
         self.imap_port_entry.grid(row=3, column=3, sticky=tk.W, pady=3)
         
-        # 白名单区域
-        whitelist_frame = ttk.LabelFrame(main_frame, text="🔐 白名单邮箱 (每行一个)", padding="8")
+        # 白名单
+        whitelist_frame = ttk.LabelFrame(left_frame, text="🔐 白名单邮箱 (每行一个)", padding="8")
         whitelist_frame.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
         whitelist_frame.columnconfigure(0, weight=1)
         whitelist_frame.rowconfigure(0, weight=1)
         
-        self.whitelist_text = scrolledtext.ScrolledText(whitelist_frame, height=4, width=80)
+        self.whitelist_text = scrolledtext.ScrolledText(whitelist_frame, height=4)
         self.whitelist_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         
-        # 命令配置区域
-        cmd_frame = ttk.LabelFrame(main_frame, text="⚙️ 命令配置", padding="8")
+        # 命令配置
+        cmd_frame = ttk.LabelFrame(left_frame, text="⚙️ 命令配置", padding="8")
         cmd_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=5)
         cmd_frame.columnconfigure(1, weight=1)
         
-        # 重启关键字
-        ttk.Label(cmd_frame, text="重启关键字 (逗号分隔):").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.restart_keywords_entry = ttk.Entry(cmd_frame, width=50)
-        self.restart_keywords_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), pady=3, padx=5)
+        ttk.Label(cmd_frame, text="重启关键字:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.restart_keywords_entry = ttk.Entry(cmd_frame)
+        self.restart_keywords_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), pady=3, padx=(5, 0))
         
-        # 关机关键字
-        ttk.Label(cmd_frame, text="关机关键字 (逗号分隔):").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.shutdown_keywords_entry = ttk.Entry(cmd_frame, width=50)
-        self.shutdown_keywords_entry.grid(row=1, column=1, sticky=(tk.W, tk.E), pady=3, padx=5)
+        ttk.Label(cmd_frame, text="关机关键字:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.shutdown_keywords_entry = ttk.Entry(cmd_frame)
+        self.shutdown_keywords_entry.grid(row=1, column=1, sticky=(tk.W, tk.E), pady=3, padx=(5, 0))
         
-        # 检查间隔
-        ttk.Label(cmd_frame, text="检查间隔 (秒):").grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.interval_label = ttk.Label(cmd_frame, text="轮询间隔 (秒):")
+        self.interval_label.grid(row=2, column=0, sticky=tk.W, pady=3)
         self.interval_entry = ttk.Entry(cmd_frame, width=10)
-        self.interval_entry.grid(row=2, column=1, sticky=tk.W, pady=3, padx=5)
+        self.interval_entry.grid(row=2, column=1, sticky=tk.W, pady=3, padx=(5, 0))
         
-        # 控制按钮区域
-        btn_frame = ttk.Frame(main_frame)
-        btn_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=10)
+        # IDLE 实时推送开关
+        def _on_idle_toggle():
+            if self.use_idle_var.get():
+                self.interval_label.config(text="重连间隔 (秒):")
+            else:
+                self.interval_label.config(text="轮询间隔 (秒):")
         
-        self.start_btn = ttk.Button(btn_frame, text="▶️ 启动监控", command=self.start_monitoring)
-        self.start_btn.grid(row=0, column=0, padx=5)
+        self.idle_check = ttk.Checkbutton(
+            cmd_frame, text="IDLE 实时推送（收到邮件立即响应）",
+            variable=self.use_idle_var, command=_on_idle_toggle
+        )
+        self.idle_check.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
         
-        self.stop_btn = ttk.Button(btn_frame, text="⏹️ 停止监控", command=self.stop_monitoring, state=tk.DISABLED)
-        self.stop_btn.grid(row=0, column=1, padx=5)
+        # 操作按钮（2列网格，均匀分布）
+        btn_frame = ttk.Frame(left_frame)
+        btn_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(8, 0))
+        btn_frame.columnconfigure(0, weight=1)
+        btn_frame.columnconfigure(1, weight=1)
+        
+        self.start_btn = ttk.Button(btn_frame, text="▶ 启动监控", command=self.start_monitoring)
+        self.start_btn.grid(row=0, column=0, padx=(0, 3), pady=3, sticky=(tk.W, tk.E))
+        
+        self.stop_btn = ttk.Button(btn_frame, text="⏹ 停止监控", command=self.stop_monitoring, state=tk.DISABLED)
+        self.stop_btn.grid(row=0, column=1, padx=(3, 0), pady=3, sticky=(tk.W, tk.E))
         
         self.test_btn = ttk.Button(btn_frame, text="🧪 测试连接", command=self.test_connection)
-        self.test_btn.grid(row=0, column=2, padx=5)
+        self.test_btn.grid(row=1, column=0, padx=(0, 3), pady=3, sticky=(tk.W, tk.E))
         
         self.save_btn = ttk.Button(btn_frame, text="💾 保存配置", command=self.save_config)
-        self.save_btn.grid(row=0, column=3, padx=5)
+        self.save_btn.grid(row=1, column=1, padx=(3, 0), pady=3, sticky=(tk.W, tk.E))
         
-        # 日志区域
+        self.cancel_btn = ttk.Button(btn_frame, text="❌ 取消重启/关机", command=self.cancel_restart)
+        self.cancel_btn.grid(row=2, column=0, columnspan=2, pady=3, sticky=(tk.W, tk.E))
+        
+        # ── 右侧日志区（占满剩余空间）───────────────────
         log_frame = ttk.LabelFrame(main_frame, text="📋 运行日志", padding="8")
-        log_frame.grid(row=4, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
+        log_frame.grid(row=0, column=1, sticky=(tk.W, tk.E, tk.N, tk.S))
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
         
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=18, width=80)
+        self.log_text = scrolledtext.ScrolledText(log_frame)
         self.log_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         
         # 状态栏
@@ -262,9 +299,10 @@ class RemoteRestartApp:
         return DEFAULT_CONFIG.copy()
     
     def save_config(self):
-        """保存配置"""
+        """保存配置（保留 UI 中未暴露的隐藏字段）"""
         try:
-            # 从 UI 收集配置
+            # 保留已有配置中 UI 未暴露的字段，避免每次保存都覆盖为硬编码默认值
+            prev_remote = self.config.get('remote_commands', {})
             config = {
                 "email": {
                     "smtp_server": self.smtp_entry.get().strip(),
@@ -281,10 +319,12 @@ class RemoteRestartApp:
                     "restart_keywords": [x.strip() for x in self.restart_keywords_entry.get().split(',') if x.strip()],
                     "shutdown_keywords": [x.strip() for x in self.shutdown_keywords_entry.get().split(',') if x.strip()],
                     "check_interval": int(self.interval_entry.get().strip() or 60),
-                    "require_confirm": False,
-                    "auto_start": True,
-                    "log_retention_days": 7,
-                    "ignore_old_days": 3
+                    "require_confirm": prev_remote.get('require_confirm', False),
+                    "auto_start": prev_remote.get('auto_start', True),
+                    "log_retention_days": prev_remote.get('log_retention_days', 7),
+                    "ignore_old_days": prev_remote.get('ignore_old_days', 3),
+                    "delete_after_process": prev_remote.get('delete_after_process', True),
+                    "use_idle": self.use_idle_var.get(),
                 },
                 "log_file": "./logs/controller.log"
             }
@@ -297,6 +337,9 @@ class RemoteRestartApp:
                 json.dump(config, f, ensure_ascii=False, indent=2)
             
             self.config = config
+            # 如果正在监控，实时更新快照使新配置立即生效
+            if self.monitoring:
+                self._monitoring_config = self._snapshot_config_from_ui()
             self.log("配置已保存")
             messagebox.showinfo("成功", "配置已保存！")
             
@@ -327,6 +370,12 @@ class RemoteRestartApp:
             self.restart_keywords_entry.insert(0, ', '.join(remote_cfg.get('restart_keywords', [])))
             self.shutdown_keywords_entry.insert(0, ', '.join(remote_cfg.get('shutdown_keywords', [])))
             self.interval_entry.insert(0, str(remote_cfg.get('check_interval', 60)))
+            
+            # IDLE 开关
+            use_idle = remote_cfg.get('use_idle', False)
+            self.use_idle_var.set(use_idle)
+            if use_idle:
+                self.interval_label.config(text="重连间隔 (秒):")
             
             self.log("配置已加载")
         except Exception as e:
@@ -453,6 +502,42 @@ class RemoteRestartApp:
         self.log("自动启动监控...")
         self.start_monitoring(silent=True)
     
+    def _snapshot_config_from_ui(self):
+        """将 UI 控件中的当前配置读取为普通字典，只能在主线程调用"""
+        remote_cfg = self.config.get('remote_commands', {})
+        return {
+            'email_addr': self.email_entry.get().strip(),
+            'auth_code': self.auth_entry.get().strip(),
+            'smtp_server': self.smtp_entry.get().strip(),
+            'smtp_port': int(self.smtp_port_entry.get().strip() or 465),
+            'imap_server': self.imap_entry.get().strip(),
+            'imap_port': int(self.imap_port_entry.get().strip() or 993),
+            'allowed_senders': [x.strip() for x in self.whitelist_text.get("1.0", tk.END).split('\n') if x.strip()],
+            'restart_keywords': [x.strip().lower() for x in self.restart_keywords_entry.get().split(',') if x.strip()],
+            'shutdown_keywords': [x.strip().lower() for x in self.shutdown_keywords_entry.get().split(',') if x.strip()],
+            'interval': int(self.interval_entry.get().strip() or 60),
+            'ignore_old_days': remote_cfg.get('ignore_old_days', 3),
+            'delete_after_process': remote_cfg.get('delete_after_process', True),
+            'use_idle': self.use_idle_var.get(),
+        }
+    
+    def cancel_restart(self):
+        """取消待执行的重启/关机命令"""
+        try:
+            result = subprocess.run(
+                ['shutdown', '/a'],
+                capture_output=True, text=True
+            )
+            if result.returncode == 0:
+                self.log("✅ 已成功取消重启/关机命令")
+                messagebox.showinfo("成功", "已取消重启/关机命令！")
+            else:
+                self.log(f"取消命令失败（可能并无待执行的命令）：{result.stderr.strip()}")
+                messagebox.showinfo("提示", "当前没有待取消的重启/关机命令。")
+        except Exception as e:
+            self.log(f"取消命令出错：{e}")
+            messagebox.showerror("错误", f"取消命令失败：{e}")
+
     def start_monitoring(self, silent=False):
         """启动监控"""
         if self.monitoring:
@@ -465,6 +550,7 @@ class RemoteRestartApp:
             return
         
         self.monitoring = True
+        self._monitoring_config = self._snapshot_config_from_ui()  # 主线程快照，供子线程使用
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
         self.status_var.set("🟢 监控中...")
@@ -475,7 +561,8 @@ class RemoteRestartApp:
         self.monitor_thread.start()
         
         if not silent:
-            messagebox.showinfo("提示", "监控已启动！\n\n程序将每分钟检查一次新邮件。")
+            mode = 'IDLE 实时推送' if self._monitoring_config.get('use_idle') else f'轮询（每 {self._monitoring_config.get("interval", 60)} 秒）'
+            messagebox.showinfo("提示", f"监控已启动！\n\n模式：{mode}")
     
     def stop_monitoring(self):
         """停止监控"""
@@ -486,29 +573,138 @@ class RemoteRestartApp:
         self.log("停止邮件监控")
     
     def monitor_loop(self):
-        """监控循环"""
-        interval = int(self.interval_entry.get().strip() or 60)
-        
+        """监控入口：根据配置选择 IDLE 推送或轮询模式"""
+        snap = self._monitoring_config or {}
+        if snap.get('use_idle', False):
+            self.idle_loop(snap)
+        else:
+            self.polling_loop(snap)
+    
+    def polling_loop(self, snap):
+        """轮询模式ﾈ子线程）"""
+        interval = snap.get('interval', 60)
         while self.monitoring:
             try:
-                self.check_emails()
+                self.check_emails(snap)
             except Exception as e:
                 self.log(f"监控出错：{e}")
-            
-            # 等待下次检查
             for _ in range(interval):
                 if not self.monitoring:
                     break
-                threading.Event().wait(1)
+                time.sleep(1)
+            snap = self._monitoring_config or snap
+            interval = snap.get('interval', 60)
+    
+    def _run_imap_idle(self, imap):
+        """
+        在已选中收件筱的 IMAP 连接上执行 IDLE。
+        返回： 'new_mail' | 'timeout' | 'stopped' | 'error'
+        - new_mail : 服务器推送了 EXISTS/RECENT，说明有新邮件
+        - timeout  : 25分钟内无事，调用方重新发起 IDLE
+        - stopped  : self.monitoring 变为 False
+        - error    : 服务器拒绝 / 网络异常
+        """
+        tag = None
+        try:
+            tag = imap._new_tag()           # bytes, e.g. b'REMS1'
+            imap.send(tag + b' IDLE\r\n')
+            resp = imap.readline()
+            if not resp.startswith(b'+'):
+                return 'error'
+            
+            sock = imap.socket()            # ssl.SSLSocket
+            deadline = time.time() + 25 * 60  # RFC 建议不超过 29 分钟
+            
+            while self.monitoring:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return 'timeout'
+                ready, _, _ = select.select([sock], [], [], min(1.0, remaining))
+                if ready:
+                    line = imap.readline()
+                    if b'EXISTS' in line or b'RECENT' in line:
+                        return 'new_mail'
+                    # EXPUNGE / FLAGS 等其他通知，继续等待
+            return 'stopped'
+        except Exception:
+            return 'error'
+        finally:
+            if tag is not None:
+                try:
+                    imap.send(b'DONE\r\n')
+                    # 消耗直到收到带 tag 的响应行
+                    for _ in range(20):
+                        line = imap.readline()
+                        if tag in line:
+                            break
+                except Exception:
+                    pass
+    
+    def idle_loop(self, snap):
+        """实时 IMAP IDLE 推送模式ﾈ子线程）"""
+        self.root.after(0, lambda: self.status_var.set('🟢 IDLE 实时推送中...'))
+        reconnect_delay = 5
+        while self.monitoring:
+            imap = None
+            try:
+                imap = imaplib.IMAP4_SSL(snap['imap_server'], snap['imap_port'])
+                imap.login(snap['email_addr'], snap['auth_code'])
+                imap.select('INBOX')
+                
+                # 检查是否支持 IDLE
+                if 'IDLE' not in imap.capabilities:
+                    self.log('⚠️ 服务器不支持 IDLE，自动切换为轮询模式')
+                    self.root.after(0, lambda: self.status_var.set('🟢 监控中（轮询）...'))
+                    if imap:
+                        try: imap.close(); imap.logout()
+                        except Exception: pass
+                        imap = None
+                    self.polling_loop(snap)
+                    return
+                
+                self.log('IDLE 实时推送已激活，等待新邮件通知...')
+                reconnect_delay = 5  # 连接成功，重置延迟
+                
+                # 先检查一次（处理断线期间错过的邮件）
+                self.check_emails(snap)
+                
+                while self.monitoring:
+                    result = self._run_imap_idle(imap)
+                    snap = self._monitoring_config or snap  # 及时获取最新配置
+                    if result == 'new_mail':
+                        self.log('📨 收到新邮件推送，立即检查...')
+                        self.check_emails(snap)
+                    elif result == 'timeout':
+                        # 25 分钟到期，重新发起 IDLEﾈ不断开连接）
+                        pass
+                    elif result in ('stopped', 'error'):
+                        break
+                    
+            except Exception as e:
+                if self.monitoring:
+                    self.log(f'IDLE 连接断开：{e}，{reconnect_delay} 秒后重连...')
+                    for _ in range(reconnect_delay):
+                        if not self.monitoring:
+                            break
+                        time.sleep(1)
+                    reconnect_delay = min(reconnect_delay * 2, 60)
+                    snap = self._monitoring_config or snap
+            finally:
+                if imap:
+                    try:
+                        imap.close()
+                        imap.logout()
+                    except Exception:
+                        pass
     
     def check_email_now(self):
-        """立即检查邮件"""
+        """立即检查邮件（始终在子线程中执行，避免阱塞 UI）"""
+        snap = self._snapshot_config_from_ui()
         if not self.monitoring:
             self.log("手动检查邮件...")
-            threading.Thread(target=self.check_emails, daemon=True).start()
         else:
-            self.log("已在监控中，将立即检查")
-            self.check_emails()
+            self.log("已在监控中，立即检查一次")
+        threading.Thread(target=self.check_emails, args=(snap,), daemon=True).start()
     
     def clear_processed(self):
         """清空已处理记录"""
@@ -518,149 +714,142 @@ class RemoteRestartApp:
             self.log("已清空已处理邮件记录")
             messagebox.showinfo("成功", "已清空记录！")
     
-    def check_emails(self):
-        """检查邮件并执行命令"""
+    def check_emails(self, snap=None):
+        """检查邮件并执行命令（子线程调用，通过 snap 参数接收配置，不访问 tkinter 控件）"""
+        if not snap:
+            self.log("配置快照不可用，跳过本次检查")
+            return
+
+        email_addr = snap.get('email_addr', '')
+        auth_code = snap.get('auth_code', '')
+        imap_server = snap.get('imap_server', '')
+        imap_port = snap.get('imap_port', 993)
+        allowed_senders = snap.get('allowed_senders', [])
+        restart_keywords = snap.get('restart_keywords', [])
+        shutdown_keywords = snap.get('shutdown_keywords', [])
+        ignore_old_days = snap.get('ignore_old_days', 3)
+        delete_after_process = snap.get('delete_after_process', True)
+
+        if not email_addr or not auth_code:
+            self.log("邮箱或授权码未配置，跳过检查")
+            return
+
+        # 截止日期：忽略更早的邮件
+        cutoff_date = (datetime.now() - timedelta(days=ignore_old_days)).replace(tzinfo=None)
+        # IMAP SINCE 按天过滤，减少拉取数量（精度为天，代码层再做精细过滤）
+        since_str = cutoff_date.strftime('%d-%b-%Y')
+
+        imap = None
         try:
-            email_addr = self.email_entry.get().strip()
-            auth_code = self.auth_entry.get().strip()
-            imap_server = self.imap_entry.get().strip()
-            imap_port = int(self.imap_port_entry.get().strip() or 993)
-            
-            # 白名单
-            whitelist_text = self.whitelist_text.get("1.0", tk.END)
-            allowed_senders = [x.strip() for x in whitelist_text.split('\n') if x.strip()]
-            
-            # 关键字
-            restart_keywords = [x.strip().lower() for x in self.restart_keywords_entry.get().split(',') if x.strip()]
-            shutdown_keywords = [x.strip().lower() for x in self.shutdown_keywords_entry.get().split(',') if x.strip()]
-            
-            # 忽略旧邮件的天数
-            ignore_old_days = self.config.get('remote_commands', {}).get('ignore_old_days', 3)
-            cutoff_date = datetime.now() - timedelta(days=ignore_old_days)
-            # 移除时区信息，避免比较错误
-            cutoff_date = cutoff_date.replace(tzinfo=None)
-            
-            # 连接 IMAP
             imap = imaplib.IMAP4_SSL(imap_server, imap_port)
             imap.login(email_addr, auth_code)
             imap.select('INBOX')
-            
-            # 搜索所有邮件（不仅仅是未读）
-            _, data = imap.search(None, 'ALL')
+
+            # 只拉取近期邮件，避免全量扫描
+            _, data = imap.search(None, f'SINCE {since_str}')
             uids = data[0].split() if data[0] else []
-            
-            # 安全获取数量
-            uid_count = len(uids) if uids else 0
-            self.log(f"邮箱共有 {uid_count} 封邮件")
-            
+            uid_count = len(uids)
+            self.log(f"近 {ignore_old_days} 天收件箱共 {uid_count} 封邮件")
+
             if uid_count == 0:
-                imap.close()
-                imap.logout()
                 return
-            
+
             processed_count = 0
-            ignored_old_count = 0
-            
+
             for uid in uids:
                 try:
                     _, msg_data = imap.fetch(uid, '(RFC822.HEADER)')
                     if not msg_data or len(msg_data) < 1:
                         continue
-                    
+
                     msg = email.message_from_bytes(msg_data[0][1])
-                    
-                    # 获取邮件日期
+
+                    # 解析邮件日期并精细过滤（SINCE 精度为天）
                     date_str = msg.get('Date', '')
                     try:
                         email_date = email.utils.parsedate_to_datetime(date_str)
-                        # 移除时区信息，转换为本地时间进行比较
                         if email_date.tzinfo is not None:
                             email_date = email_date.replace(tzinfo=None)
                     except Exception:
                         email_date = datetime.now()
-                    
-                    # 忽略太老的邮件
+
                     if email_date < cutoff_date:
-                        ignored_old_count += 1
                         continue
-                    
-                    # 获取发件人
-                    from_addr_raw = msg.get('From')
-                    if from_addr_raw:
-                        from_addr = email.utils.parseaddr(str(from_addr_raw))[1]
-                    else:
-                        from_addr = ""
-                    
-                    # 检查白名单
+
+                    # 发件人检查
+                    from_addr_raw = msg.get('From', '')
+                    from_addr = email.utils.parseaddr(str(from_addr_raw))[1]
+
                     if from_addr not in allowed_senders:
                         continue
-                    
-                    # 检查是否已处理
-                    email_id = f"{from_addr}:{uid.decode()}"
-                    if email_id in self.state.get('processed_emails', []):
+
+                    # 使用 Message-ID 去重（比 IMAP 序列号稳定，序列号在删除邮件后会重新编号）
+                    message_id = msg.get('Message-ID', '').strip()
+                    if not message_id:
+                        # 兜底：发件人 + 日期 + UID 组合
+                        message_id = f"{from_addr}:{date_str}:{uid.decode()}"
+
+                    if message_id in self.state.get('processed_emails', []):
                         continue
-                    
-                    # 获取主题
-                    subject_raw = msg.get('Subject')
-                    subject = self._decode_subject(subject_raw)
-                    
+
+                    # 解码主题
+                    subject = self._decode_subject(msg.get('Subject'))
                     subject_lower = subject.lower()
                     self.log(f"检查邮件 - 发件人：{from_addr}, 主题：{subject}")
-                    
+
+                    command_executed = False
+
                     # 检查重启命令
                     for keyword in restart_keywords:
                         if keyword in subject_lower:
                             self.log(f">>> 发现重启命令！发件人：{from_addr}")
                             self.execute_command('restart', from_addr)
-                            # 标记为已处理
-                            self.state.setdefault('processed_emails', []).append(email_id)
-                            self.save_state()
-                            processed_count += 1
-                            # 删除邮件
-                            self.delete_email(imap, uid)
+                            command_executed = True
                             break
-                    
-                    # 检查关机命令
-                    for keyword in shutdown_keywords:
-                        if keyword in subject_lower:
-                            self.log(f">>> 发现关机命令！发件人：{from_addr}")
-                            self.execute_command('shutdown', from_addr)
-                            # 标记为已处理
-                            self.state.setdefault('processed_emails', []).append(email_id)
-                            self.save_state()
-                            processed_count += 1
-                            # 删除邮件
+
+                    # 检查关机命令（未匹配重启才继续检查，防止双触发）
+                    if not command_executed:
+                        for keyword in shutdown_keywords:
+                            if keyword in subject_lower:
+                                self.log(f">>> 发现关机命令！发件人：{from_addr}")
+                                self.execute_command('shutdown', from_addr)
+                                command_executed = True
+                                break
+
+                    if command_executed:
+                        # 标记为已处理并持久化
+                        self.state.setdefault('processed_emails', []).append(message_id)
+                        self.save_state()
+                        processed_count += 1
+                        if delete_after_process:
                             self.delete_email(imap, uid)
-                            break
-                            
+
                 except Exception as e:
                     self.log(f"处理邮件失败：{e}")
                     continue
-            
-            # 永久删除标记为删除的邮件
+
+            # 真正删除被标记的邮件
             try:
                 imap.expunge()
-                self.log("已清理已删除的邮件")
             except Exception as e:
                 self.log(f"清理删除邮件失败：{e}")
-            
-            imap.close()
-            imap.logout()
-            
-            if processed_count > 0 or ignored_old_count > 0:
-                self.log(f"检查完成：处理 {processed_count} 封新邮件，忽略 {ignored_old_count} 封旧邮件")
-            
+
+            if processed_count > 0:
+                self.log(f"检查完成：执行了 {processed_count} 条指令")
+
         except Exception as e:
             self.log(f"检查邮件失败：{e}")
+        finally:
+            if imap:
+                try:
+                    imap.close()
+                    imap.logout()
+                except Exception:
+                    pass
     
     def delete_email(self, imap, uid):
-        """删除指定邮件"""
+        """将邮件标记为删除（调用方决定是否调用，需配合 expunge 生效）"""
         try:
-            delete_enabled = self.config.get('remote_commands', {}).get('delete_after_process', True)
-            if not delete_enabled:
-                return
-            
-            # 标记为删除
             imap.store(uid, '+FLAGS', '\\Deleted')
             self.log(f"邮件已标记删除：{uid.decode()}")
         except Exception as e:
@@ -725,24 +914,15 @@ class RemoteRestartApp:
                 self.log("通知邮件发送失败：邮箱配置不完整")
                 return
             
-            # 发送给命令发起人（如果在白名单中）
+            # 发送给命令发起人
             to_addr = from_addr if from_addr else from_addr_cfg
             
-            import smtplib
-            from email.mime.text import MIMEText
-            from email.header import Header
-            
-            # 创建邮件
-            msg = MIMEText('', 'plain', 'utf-8')
-            msg['From'] = from_addr_cfg
-            msg['To'] = to_addr
-            
-            # 设置主题和内容
+            # 构建邮件内容（先确定 body，再传入 MIMEText，保证 utf-8 编码正确）
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             computer_name = os.environ.get('COMPUTERNAME', 'Unknown')
             
             if cmd_type == 'restart':
-                msg['Subject'] = Header('🔄 [远程重启] 命令已执行', 'utf-8')
+                subject = '🔄 [远程重启] 命令已执行'
                 body = f"""【远程重启通知】
 
 电脑名称：{computer_name}
@@ -756,7 +936,7 @@ class RemoteRestartApp:
 此邮件由远程重启控制器自动发送
 """
             else:  # shutdown
-                msg['Subject'] = Header('⏻ [远程关机] 命令已执行', 'utf-8')
+                subject = '⏻ [远程关机] 命令已执行'
                 body = f"""【远程关机通知】
 
 电脑名称：{computer_name}
@@ -770,7 +950,10 @@ class RemoteRestartApp:
 此邮件由远程重启控制器自动发送
 """
             
-            msg.set_payload(body)
+            msg = MIMEText(body, 'plain', 'utf-8')
+            msg['From'] = from_addr_cfg
+            msg['To'] = to_addr
+            msg['Subject'] = Header(subject, 'utf-8')
             
             # 发送邮件
             server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10)
